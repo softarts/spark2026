@@ -167,12 +167,15 @@ work/examples/
 ├── notebooks/
 │   ├── 01_wordcount_local.ipynb      Local Mode
 │   ├── 02_wordcount_executor.ipynb   Kubernetes Client Mode（Executor Pods）
-│   └── 03_wordcount_s3a.ipynb        读写 Silo（S3A）；可切换 Local / Executor Pods
+│   ├── 03_wordcount_s3a.ipynb        读写 Silo（S3A）；可切换 Local / Executor Pods
+│   ├── 04_batch_evidence.ipynb       批次证据：数据质量、对账、血缘、审计记录（§4.7）
+│   └── 05_dbs_delta.ipynb            下载 DBS 日线，验证 Delta Lake（projects/investdbs/README.md）
 └── jobs/
     ├── wordcount_local.py            Local Mode，终端运行
     ├── wordcount_executor.py         Client Mode，终端运行
     ├── wordcount.py                  Cluster Mode（spark-submit），可选读写 S3A
-    └── test_s3a.py                   Local Mode 读写 Silo（文本 + Parquet）
+    ├── test_s3a.py                   Local Mode 读写 Silo（文本 + Parquet）
+    └── recon/                        批次证据：evidence.py（库）、pipeline.py（作业）、test_evidence.py（单元测试）
 ```
 
 **示例目录每次启动 Notebook Server 时都会从镜像重新复制。** 要修改示例，先复制到 `work/` 下的其他位置。
@@ -295,6 +298,43 @@ user-<用户名>/jupyter-<用户名> Pod
 
 `01`、`02` 和 `wordcount_local.py` 的输入来自内存中的 `parallelize([...])`，结果只打印，**不写 Silo 数据**（它们只写 event log）。另一个读写 Silo 的脚本是 `test_s3a.py`，写到 `s3a://spark-data/users/<用户名>/test-s3a/run-<时间戳>/`。
 
+### 4.7 `04_batch_evidence.ipynb`：批次证据（数据质量、对账、血缘、审计）
+
+一个很小的受控流水线：合成交易批次（5 列）→ 质量检查 → 一条 Spark SQL 转换 → 输入与输出对账 → 全部通过才发布 → 回读核对 → 每次尝试都追加一条证据。设计、逐步测试过程与实测结果见 [docs/recon_audit.md](docs/recon_audit.md)。
+
+Notebook 依次演示：正常批次（PASSED，发布）→ 7 行未知币种被 INNER JOIN 静默丢掉，只有对账发现（FAILED，不发布）→ Schema 漂移（FAILED）→ 修正后重新交付和原样重跑（PASSED，输出不重复）→ 用 Spark SQL 查询证据表。
+
+数据都在 `s3a://spark-data/users/<用户名>/recon/` 下：
+
+| 路径 | 内容 |
+| :--- | :--- |
+| `input/batch_date=<日期>/` | 落地的批次 |
+| `output/event_date=<日期>/` | 已发布的结果（只有 PASSED 的批次） |
+| `audit_batch_evidence/` | 每次尝试一行：状态、各项检查、输入输出文件清单哈希、代码哈希、镜像与 git 版本、Spark 配置摘要 |
+| `audit_batch_control_totals/` | 每次尝试按输入/输出、币种的行数和金额合计 |
+| `evidence_json/batch_id=<日期>/attempt=<n>.json` | 同一条证据的可读版本，可在 Silo Console 中打开 |
+
+终端和 Cluster Mode：
+
+```bash
+python3 ~/work/examples/jobs/recon/test_evidence.py -v          # 单元测试（本地目录，不用 Silo）
+python3 ~/work/examples/jobs/recon/pipeline.py --batch-date 2026-11-02 --generate
+python3 ~/work/examples/jobs/recon/pipeline.py --batch-date 2026-11-03 --generate --defects duplicate_key,unknown_currency
+
+/opt/spark/bin/spark-submit --master k8s://https://kubernetes.default.svc:443 --deploy-mode cluster \
+  --name recon-2026-11-04 \
+  --conf spark.kubernetes.namespace=$SPARK_LAB_NAMESPACE \
+  --conf spark.kubernetes.authenticate.driver.serviceAccountName=spark-runner \
+  --conf spark.kubernetes.container.image=$SPARK_LAB_RUNTIME_IMAGE \
+  --conf spark.kubernetes.container.image.pullPolicy=Never \
+  --conf spark.kubernetes.driverEnv.SPARK_USER=$SPARK_USER \
+  local:///opt/spark-lab/examples/jobs/recon/pipeline.py --batch-date 2026-11-04 --generate
+```
+
+可注入的缺陷：`duplicate_key`、`null_amount`、`unknown_currency`、`late_data`、`schema_drift`。检查失败时作业退出码为 2。Cluster Mode 需要 `driverEnv.SPARK_USER`，否则证据里的用户是 `jovyan`。
+
+当前证据表是 Parquet：追加不是原子的，"只追加"只是约定。改用 Delta Lake 是下一步（`docs/recon_audit.md` 第 2 节 Step 2）。
+
 ---
 
 ## 5. 查看作业：History Server 与 Headlamp
@@ -355,7 +395,66 @@ s3a://spark-data/spark-logs/      所有应用的 event log（History Server 读
 
 **这只是约定，不是隔离。** 所有用户使用同一个 `lab-user` 凭证，能读写彼此的对象，包括 event log（练手项目接受；以后可改为每用户一个 Silo 用户和策略）。
 
-### 6.2 存储是怎么挂载的
+### 6.2 Silo 是怎么部署的，endpoint 从哪里来
+
+Silo 只由一个文件 `k8s/30-silo.yaml` 定义，里面有三个对象，`startcluster.sh` 用 `kubectl apply` 创建：
+
+| 对象（kind） | 名称 | 作用 |
+| :--- | :--- | :--- |
+| PersistentVolumeClaim | `silo-data` | 申请一块磁盘，挂到 Silo 容器的 `/data`，对象数据都存在这里（§6.3） |
+| Deployment | `silo` | 定义"运行什么"：镜像 `pgsty/silo@sha256:c20d…`、启动参数 `server /data --console-address :9001`、两个容器端口（`9000` 命名为 `s3`，`9001` 命名为 `console`）、root 凭证（来自 Secret `silo-root-credentials`）。Deployment 通过 ReplicaSet 保证始终有 1 个 Pod 在运行，Pod 被删掉或节点重启后会自动重建，但每次新 Pod 的名字和 IP 都会变 |
+| Service | `silo` | 给这组 Pod 一个**稳定的名字和虚拟 IP**。它不运行任何程序，只做转发：把发到 `silo:9000` 的流量转到当前 Pod 的 `s3` 端口，把 `silo:9001` 转到 `console` 端口 |
+
+**Deployment 与 Service 的关系：靠 label 关联，彼此并不直接引用。**
+
+```text
+Deployment silo
+  └─ Pod 模板带 label  app.kubernetes.io/name=silo
+       └─ ReplicaSet silo-59499cf8dc ──创建──► Pod silo-59499cf8dc-pqgzn   IP 10.244.0.8（会变）
+                                                    ▲
+Service silo  selector: app.kubernetes.io/name=silo │ Kubernetes 持续把匹配 selector 的
+  ClusterIP 10.96.78.121（不变）                     │ Pod IP 写进 EndpointSlice
+  port 9000 → targetPort s3 ────────────────────────┘
+  port 9001 → targetPort console
+```
+
+上面的名字和 IP 是当前集群的实测值（`kubectl -n spark-lab get svc silo`、`get endpointslices -l kubernetes.io/service-name=silo`）。Pod 重建后 Pod IP 会变，Service 的 ClusterIP 和 DNS 名不变，所以客户端只需要记住 Service 的名字。
+
+**`http://silo.spark-lab.svc:9000` 这个地址的组成：**
+
+| 部分 | 来源 |
+| :--- | :--- |
+| `silo` | Service 的 `metadata.name`（`k8s/30-silo.yaml`） |
+| `spark-lab` | Service 所在的命名空间 |
+| `svc` | 集群 DNS（CoreDNS）的固定格式：`<service>.<namespace>.svc.cluster.local`，可以省略结尾的 `.cluster.local` |
+| `9000` | Service 的 `port`，再由 `targetPort: s3` 转到容器的 9000 端口 |
+
+用户的 Notebook 和 Spark Pod 运行在 `user-<用户名>` 命名空间，所以必须带上命名空间 `spark-lab`。只写 `silo` 只能在 `spark-lab` 内部解析。Phase 2 曾因为 Hub 地址只写了短名 `hub` 而导致 Notebook 启动失败（见 `docs/spark_usermanagement_design.md`），是同一个原因。
+
+**这个地址写在哪里：** Service 的名字决定了地址，但 Spark 不会自动发现它，需要客户端配置：
+
+| 位置 | 配置 | 谁使用 |
+| :--- | :--- | :--- |
+| `jupyterhub/values.yaml` → `singleuser.extraEnv.SILO_ENDPOINT` | `http://silo.spark-lab.svc:9000` | Notebook 中的环境变量，你在 Jupyter 里看到的就是这个；示例代码用它设置 `fs.s3a.endpoint` |
+| `images/spark-defaults.conf` → `spark.hadoop.fs.s3a.endpoint` | 同上 | 所有 Spark 应用的默认 S3A 地址，包括 event log 和 History Server |
+| `jupyterhub/spark_lab_hook.py` | 同上 | 删除用户时，清理 Pod 用 `mcli` 连接 Silo |
+| `startcluster.sh`、`scripts/silo-export.sh` | `127.0.0.1:9000` | 这些命令通过 `kubectl exec` 在 Silo 容器内部运行，所以直接连本机 |
+
+如果要改 Service 的名字或端口，以上几处都要一起改。
+
+**浏览器访问 Console 的路径**不经过这个地址：Traefik 把 `http://localhost:8080/silo/` 转发到同一个 Service 的 9001 端口（`k8s/50-ingress.yaml`），`MINIO_BROWSER_REDIRECT_URL` 告诉 Console 它挂在 `/silo` 子路径下。S3 API（9000）没有对外暴露。
+
+**其他相关配置：**
+
+| 配置 | 位置 | 说明 |
+| :--- | :--- | :--- |
+| root 凭证 | Secret `spark-lab/silo-root-credentials`，值来自 `.lab/credentials.env` | 通过环境变量 `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` 注入 Silo；Silo 兼容 MinIO 的环境变量名 |
+| 共享用户 `lab-user` 和策略 `spark-data-rw` | `startcluster.sh` 用 `mcli admin user add` / `policy attach` 创建 | 凭证保存在 Secret `spark-lab/silo-shared-credentials`，Hub 复制到每个用户命名空间 |
+| Bucket、目录标记 | `startcluster.sh` | `spark-data`、`shared/wordcount/sample.txt`、`spark-logs/.keep` |
+| S3A 客户端设置 | `images/spark-defaults.conf` | `path.style.access=true`（集群内没有 `<bucket>.silo...` 这样的通配 DNS）、`connection.ssl.enabled=false`（集群内是明文 HTTP）、凭证来自环境变量 |
+| 健康检查 | Deployment 中的 `readinessProbe` / `livenessProbe` | TCP 检查 9000 端口；没通过 readiness 的 Pod 不会被 Service 转发流量 |
+
+### 6.3 存储是怎么挂载的
 
 仓库中的 `data/` 目录**没有**挂载给 Silo；`data/silo-export/` 只是导出脚本的输出目录。
 
@@ -373,7 +472,7 @@ PVC spark-lab/silo-data（StorageClass standard，provisioner rancher.io/local-p
 
 用户的 Notebook 主目录（PVC `user-<用户名>/claim-<用户名>`）和 Hub 数据库（PVC `spark-lab/hub-db-dir`，含所有账号）使用同样的链路。
 
-### 6.3 能否在 Mac 本地硬盘上看到实际的存储文件？
+### 6.4 能否在 Mac 本地硬盘上看到实际的存储文件？
 
 **不能直接看到。** 数据确实在 Mac 硬盘上，但有两层阻隔：
 

@@ -34,8 +34,12 @@ if [ "$BUILD" -eq 0 ]; then
   want_hash="$have_hash"
 elif [ "$have_hash" != "$want_hash" ]; then
   log "    building (images/, jobs/ or notebooks/ changed)"
+  # Commit the image is built from, for the audit evidence (see images/Dockerfile).
+  git_sha=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+  [ -n "$(git status --porcelain 2>/dev/null)" ] && git_sha="$git_sha-dirty"
   docker build --quiet --platform linux/arm64 \
     --build-arg LAB_INPUTS_HASH="$want_hash" \
+    --build-arg LAB_GIT_SHA="$git_sha" \
     -t "$RUNTIME_IMAGE" -f images/Dockerfile . >/dev/null
 else
   log "    up to date (inputs $want_hash)"

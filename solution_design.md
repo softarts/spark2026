@@ -3,7 +3,7 @@
 **文档类型：** Solution Design / Implementation Brief  
 **目标读者：** 后续负责实现本实验环境的 AI Agent 或工程师  
 **当前范围：** Phase 1 — Interactive Spark Development Environment  
-**文档状态：** Phase 1 已实现并验证（2026-11-22），实现记录见 §13，后续阶段计划见 §14；多用户改造已实现并验证（2026-11-23），见 §16  
+**文档状态：** Phase 1 已实现并验证（2026-11-22），实现记录见 §13，后续阶段计划见 §14；多用户改造已实现并验证（2026-11-23），见 §16；批次证据实验 Step 0–1 已实现并验证（2026-12-25），见 §17 和 docs/recon_audit.md  
 **核心目标：** 恢复并升级已有 Apache Spark / PySpark 平台经验，理解现代 Spark 交互式开发平台与分布式执行机制。
 
 ---
@@ -41,6 +41,8 @@
 - Hadoop / Hive 集群运维教学。
 
 JD 和个人经历会作为目标岗位背景及既有能力映射材料保留，但不据此扩大实验范围。
+
+**补充（2026-12-25）：** §17 的批次证据实验使用一张极简的合成交易表（5 列：编号、账户、金额、币种、时间）作为数据载体，只用来验证 Spark 上的数据质量、Schema、对账、血缘与审计证据机制。它不实现支付处理、记账或监管报送规则，上面的范围限制不变。
 
 ### 1.3 设计原则
 
@@ -1025,6 +1027,22 @@ JupyterHub 本身负责：`/hub/admin` 管理用户（管理员标记、启停�
 ### 16.4 未做（接受的风险或后续）
 
 每用户 Silo 凭证、NetworkPolicy（kindnet 不执行）、Spark UI 鉴权、TLS、限制 Hub 权限的准入策略、资源用量统计。
+
+---
+
+## 17. 批次证据：数据质量、对账、血缘与审计记录（2026-12-25）
+
+完整设计、检查项、逐步测试过程和实测输出见 [docs/recon_audit.md](docs/recon_audit.md)，操作说明见 README.md §4.7。本节只记录结论。
+
+| 方面 | 结论 |
+|---|---|
+| 目的 | 对应 JD 中 data quality、lineage、reconciliation、audit evidence；验证 Spark 上的控制机制，不做支付或报送业务 |
+| 规则 | 所有检查都 PASSED 才发布；每次尝试（无论成败）都追加一条证据 |
+| 实现 | `jobs/recon/evidence.py`（库）、`pipeline.py`（作业，失败退出码 2）、`test_evidence.py`（单元测试）、`notebooks/04_batch_evidence.ipynb` |
+| 检查 | Schema 合同、主键唯一、必填非空、批次日期；输入与转换结果的行数和按币种控制总数（DECIMAL）；发布后回读再对账 |
+| 证据 | `audit_batch_evidence/`、`audit_batch_control_totals/`（Parquet 追加）和 `evidence_json/`；含文件清单哈希（文件级血缘）、代码哈希、镜像与 git 版本、脱敏后的 Spark 配置摘要 |
+| 状态 | Step 0（单元测试 8/8）与 Step 1（Silo 上 Local 和 Cluster Mode）完成，2026-12-25 首次验证，2026-12-27 按测试过程复测一致；Step 2（证据表改为 Delta Lake）未开始，需先核实与 Spark 4.1.0 匹配的 Delta 版本 |
+| 主要局限 | Parquet 追加和分区覆盖在 S3A 上不原子；"只追加"只是约定；同一批次并发运行时尝试号可能重复。由 Step 2 解决 |
 
 
 # task 2026-11-19

@@ -5,3 +5,7 @@ data/silo-export/
 .ipynb_checkpoints/
 __pycache__/
 .DS_Store
+# investdbs: the repo is public. The handoff note holds personal holdings and
+# doubao_solution.md is a third-party article, so both stay local.
+projects/investdbs/analysis/handoff_*.md
+projects/investdbs/analysis/doubao_solution.md

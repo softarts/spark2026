@@ -69,3 +69,12 @@ USER 1000
 # It lets the script skip the build and the node import when nothing changed.
 ARG LAB_INPUTS_HASH=unset
 LABEL org.sparklab.inputs-hash=${LAB_INPUTS_HASH}
+# Build fingerprint, readable by jobs at run time (jobs/recon/evidence.py
+# records it in every audit evidence row). LAB_GIT_SHA is the commit checked out
+# when the image was built, with "-dirty" if the work tree had changes. The
+# inputs hash is the exact content hash of images/, jobs/ and notebooks/; the
+# git SHA can lag behind when only other files (docs) changed, because the
+# image is rebuilt only when the inputs hash changes.
+ARG LAB_GIT_SHA=unknown
+ENV SPARK_LAB_IMAGE_INPUTS_HASH=${LAB_INPUTS_HASH} \
+    SPARK_LAB_BUILD_GIT_SHA=${LAB_GIT_SHA}
